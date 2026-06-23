@@ -39,3 +39,32 @@ def test_learnability_filter():
     y_noise = rng.standard_normal(300).astype("float32")
     assert sp.is_learnable(X, y_signal, "regression") is True
     assert sp.is_learnable(X, y_noise, "regression") is False
+
+
+def test_filtered_accepts_tuple_prior():
+    """filtered() must work with priors that return a (X, y, n_classes) tuple, not only a Task."""
+    def tuple_prior(rng):
+        X = rng.standard_normal((256, 6)).astype("float32")
+        yv = (X[:, 0] + X[:, 1]).astype("float32")
+        return X, ((yv - yv.mean()) / (yv.std() + 1e-6)).astype("float32"), 1
+    out = sp.filtered(tuple_prior)(np.random.default_rng(0))
+    assert isinstance(out, tuple) and len(out) == 3
+
+
+def test_meta_train_handles_small_tables():
+    """n_ctx larger than a task's row count must not crash or poison params with NaN."""
+    def small(rng):
+        X = rng.standard_normal((40, 5)).astype("float32"); w = rng.standard_normal(5)
+        yv = (X @ w).astype("float32")
+        return sp.Task(X, ((yv - yv.mean()) / (yv.std() + 1e-6)).astype("float32"), 1, "regression")
+    m = sp.SpectralPFKM().to(sp.default_device())
+    sp.meta_train(m, small, steps=10, n_ctx=128)
+    assert not any(np.isnan(p.detach().cpu().numpy()).any() for p in m.parameters())
+
+
+def test_conformal_rejects_tiny_context():
+    import pytest
+    reg = sp.SpectralRegressor().meta_train(prior=_toy_regression, steps=50)
+    reg.fit(np.random.randn(3, 4).astype("float32"), np.random.randn(3).astype("float32"))
+    with pytest.raises(ValueError):
+        reg.predict_interval(np.random.randn(5, 4).astype("float32"))

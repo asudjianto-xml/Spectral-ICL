@@ -9,6 +9,8 @@ it, because balanced class labels are already learnable.
 from __future__ import annotations
 import numpy as np
 
+from .model import _unpack
+
 
 def is_learnable(X, y, task: str, *, reg_min_r2: float = 0.10,
                  cls_min_acc: float = 0.60, cls_margin: float = 0.10, max_rows: int = 1000) -> bool:
@@ -43,13 +45,15 @@ def filtered(prior, *, reg_min_r2: float = 0.10, cls_min_acc: float = 0.60,
              cls_margin: float = 0.10, max_tries: int = 8):
     """Wrap a prior so it only emits learnable tasks.
 
-    Returns a new sampler ``sample(rng) -> Task`` that redraws (up to ``max_tries`` times) until the
-    drawn task passes :func:`is_learnable`, then returns the last draw regardless.
+    Returns a new sampler ``sample(rng) -> <same type as prior returns>`` that redraws (up to
+    ``max_tries`` times) until the drawn task passes :func:`is_learnable`, then returns the last draw
+    regardless. Works with priors that return a :class:`~spectral_pfkm.Task` or a tuple
+    ``(X, y, n_classes)``.
     """
     def sample(rng):
         out = prior(rng)
         for _ in range(max_tries):
-            X, y, task = out.X, out.y, out.task
+            X, y, _, task = _unpack(out)
             if is_learnable(X, y, task, reg_min_r2=reg_min_r2,
                             cls_min_acc=cls_min_acc, cls_margin=cls_margin):
                 return out

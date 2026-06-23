@@ -121,7 +121,10 @@ def meta_train(model, sample_task, steps: int = 4000, lr: float = 2e-3, n_ctx: i
     for step in range(steps):
         X, y, nc, task = _unpack(sample_task(rng))
         X = torch.as_tensor(np.asarray(X), dtype=torch.float32, device=device)
-        perm = torch.randperm(len(X), device=device); ctx, qry = perm[:n_ctx], perm[n_ctx:]
+        if len(X) < 2:                               # need at least one context and one query row
+            continue
+        n = min(n_ctx, len(X) - 1)                   # context size for this task; query is the rest
+        perm = torch.randperm(len(X), device=device); ctx, qry = perm[:n], perm[n:]
         if task == "regression":
             y = torch.as_tensor(np.asarray(y), dtype=torch.float32, device=device)
             Xc, Xq, yc, _, _ = standardize(X[ctx], X[qry], y[ctx])
@@ -133,7 +136,7 @@ def meta_train(model, sample_task, steps: int = 4000, lr: float = 2e-3, n_ctx: i
             Xc, Xq = (X[ctx] - mu) / sd, (X[qry] - mu) / sd
             c = model.fingerprint(Xc, y[ctx].float())
             H = model.row_vectors(torch.cat([Xc, Xq], 0), c)
-            p = model.clf_proba(H[:n_ctx], y[ctx], H[n_ctx:], nc); loss = F.nll_loss(p.log(), y[qry])
+            p = model.clf_proba(H[:n], y[ctx], H[n:], nc); loss = F.nll_loss(p.log(), y[qry])
         opt.zero_grad(); loss.backward(); nn.utils.clip_grad_norm_(model.parameters(), 5.0)
         opt.step(); sched.step()
         if progress and (step + 1) % max(1, steps // 10) == 0:
@@ -165,10 +168,16 @@ def conformal_interval(model, Xc, yc, Xq, alpha: float = 0.1, seed: int = 0):
     """Block 6: split-conformal radius for a (1 - alpha) interval (regression).
 
     Returns (mean_query, radius); the interval is mean_query +/- radius with finite-sample coverage.
+    The query mean comes from the model fit on the proper-training split (not the full context), so
+    that the calibration residuals and the test prediction use the same model -- this is what the
+    split-conformal guarantee requires.
     """
     Xc = np.asarray(Xc); yc = np.asarray(yc)
-    rng = np.random.default_rng(seed); idx = rng.permutation(len(Xc)); cut = len(idx) * 3 // 4
+    if len(Xc) < 4:
+        raise ValueError(f"conformal_interval needs at least 4 context rows; got {len(Xc)}")
+    rng = np.random.default_rng(seed); idx = rng.permutation(len(Xc))
+    cut = min(max(len(idx) * 3 // 4, 1), len(idx) - 1)        # both splits non-empty
     tr, cal = idx[:cut], idx[cut:]
     res = np.abs(yc[cal] - predict(model, Xc[tr], yc[tr], Xc[cal])[0])
     q = min(np.ceil((len(res) + 1) * (1 - alpha)) / len(res), 1.0)
-    return predict(model, Xc[tr], yc[tr], Xq)[0], float(np.quantile(res, q))
+    return predict(model, Xc[tr], yc[tr], Xq)[0], float(np.quantile(res, q, method="higher"))
