@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "spectral-pfkm"
+version = "0.1.0"
+description = "Spectral Prior-Fitted Kernel Machines: a minimalist zero-shot in-context learner for tabular data."
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+authors = [
+    { name = "Agus Sudjianto" },
+    { name = "Aijun Zhang" },
+]
+keywords = ["tabular", "in-context-learning", "zero-shot", "prior-fitted-networks", "kernel-machine"]
+dependencies = [
+    "numpy>=1.21",
+    "torch>=2.0",
+    "scikit-learn>=1.0",
+]
+
+[project.optional-dependencies]
+tabicl = ["tabicl"]
+dev = ["pytest"]
+
+[project.urls]
+Homepage = "https://github.com/"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["spectral_pfkm*"]
