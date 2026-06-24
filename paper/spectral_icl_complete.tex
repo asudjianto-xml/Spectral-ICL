@@ -11,6 +11,8 @@
 \usepackage{algpseudocode}
 \usepackage{xcolor}
 \usepackage{mdframed}
+\usepackage{tikz}
+\usetikzlibrary{positioning, arrows.meta, fit, backgrounds}
 
 \theoremstyle{definition}
 \newtheorem{definition}{Definition}[section]
@@ -74,9 +76,12 @@ coverage, at the level of a graduate text. Part~II is the empirical bridge: on C
 Housing and Taiwan credit default we compare gradient-boosted trees, a raw-kernel floor, the
 \emph{zero-shot} learner (meta-trained once on a synthetic prior and never shown the target),
 and a \emph{task-trained} version of the same architecture (trained by gradient on the target's
-own data). The gap between those last two is exactly what the zero-shot constraint costs, and we
-measure it. We then \emph{engineer the prior} to close that gap, arriving at a single frozen checkpoint
-that transfers across a suite of held-out tables. The organizing idea throughout is a single
+own data; the task-trained model uses the target's full training split through repeated episodes, so it
+is an \emph{oracle upper bound}, not a $1000$-row competitor). The gap between those two rows bounds what
+the zero-shot constraint costs. We then \emph{engineer the prior} to narrow that gap, and on these two
+datasets a borrowed broad prior, carried by training scale and a learnability filter, reaches the
+hand-built one. We set out the recipe for a single broad checkpoint and leave a full multi-dataset
+benchmark to future work. The organizing idea throughout is a single
 \emph{seam}: every parameter is learned
 once, in advance, by gradient descent, and on a new table nothing is trained --- prediction is
 one closed-form pass. The representation is spectral end to end: columns are described by their
@@ -183,6 +188,105 @@ heavily skewed counts. The target is binary, so this is a classification instanc
 head handles with one small change described in Block~5.
 \end{example}
 
+\section{The framework: learning is choosing a kernel}\label{sec:framework}
+
+Before the blocks, the idea they implement. A prediction at a query point borrows strength from the
+context through a notion of similarity --- a \emph{kernel}. Once a positive-semidefinite kernel $k$ is
+fixed, the rest is mechanical: kernel ridge regression, equivalently the Gaussian-process posterior
+mean, gives the predictor in closed form,
+\begin{equation}
+\hat f(x) = k(x, X_C)\,(\bm K_{CC} + \lambda I)^{-1} y_C, \qquad (\bm K_{CC})_{ij} = k(x_i, x_j),
+\label{eq:framework-krr}
+\end{equation}
+a fixed functional of $k$ over the labeled context $C$. So learning a tabular predictor is choosing the
+kernel $k$ from a parameterized family. This is the standpoint of the Multi-Scale Spectral Kernel
+Machine (MS-SKM) \cite{sudjianto2026msskm}, on which this construction builds, and it tells us what the
+blocks are for: every block exists to assemble a data-adapted kernel, and Block~5 is the solve
+\eqref{eq:framework-krr} itself.
+
+\paragraph{A spectral kernel, one coordinate at a time.} Which kernels are admissible, and how do we
+parameterize them? By Bochner's theorem a stationary kernel is the Fourier transform of a nonnegative
+spectral measure, so learning a stationary kernel is estimating that measure. Rather than estimate it
+jointly on $\R^d$, the spectral kernel machine estimates a measure on \emph{each coordinate}: it places
+cosine and sine features at bank frequencies $\{\omega_m\}_{m=1}^M$, weighted per column,
+\begin{equation}
+\psi(x)_{j} = \big[a_{j,m}\cos(\omega_{m}\,x_j),\ a_{j,m}\sin(\omega_{m}\,x_j)\big]_{m=1}^{M},
+\label{eq:framework-psi}
+\end{equation}
+so that the inner product $\langle \psi(x), \psi(x')\rangle$ is a sum of per-coordinate
+spectral-mixture kernels: a one-dimensional Fourier expansion applied independently to each column, the
+periodic numeric embedding of tabular deep learning read spectrally. This is exactly the shared Fourier
+bank of Block~2, and the per-column amplitudes $a_{j,m}$ are what Block~3 sets.
+
+\paragraph{Interactions come from the kernel, not the mixer.} Equation \eqref{eq:framework-psi} is
+additive across columns, so on its own it has no interactions. The spectral kernel machine adds them in
+one move: a warp of the features followed by a radial base kernel,
+\begin{equation}
+k(x,x') = \exp\!\big(-\lVert W(\psi(x) - \psi(x'))\rVert / T\big),
+\label{eq:framework-deep}
+\end{equation}
+a deep kernel with a shallow spectral front end. The interactions come from the radial nonlinearity,
+not the linear map: a linear readout on $\psi$ stays additive for any $W$, whereas the Laplace form
+\eqref{eq:framework-deep} does not factor across coordinates and so carries interactions even with no
+mixing. This is the Laplace head of Block~5, with its per-coordinate lengthscales in the role of the
+warp. The base machine also fuses several such kernels at different frequency bands on the simplex, a
+multi-resolution bank; a single bank is enough here (Part~II), so we keep one.
+
+\paragraph{From per-dataset fitting to in-context construction.} The base spectral kernel machine fits
+its kernel parameters --- frequencies, amplitudes, relevance scales and warp --- by gradient descent on
+one dataset. That is exactly the per-dataset training a zero-shot learner forbids. The move this paper
+makes is to \emph{produce} those kernel parameters in context rather than fit them. A frozen network
+reads the context and emits the parts of the kernel that must adapt to the table: Block~1 summarizes
+each column by a statistic of its joint distribution with the target, and Block~3 turns that summary
+into the column's spectral weighting in \eqref{eq:framework-psi}. The data-adapted spectral kernel is
+assembled in a single forward pass on a new table, and the closed-form solve \eqref{eq:framework-krr}
+finishes the prediction, with no gradient step on that table. The six blocks that follow are this
+in-context construction, read in order (Figure~\ref{fig:blocks}).
+
+\begin{figure}[t]
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}[
+  font=\footnotesize, >=Stealth,
+  block/.style={draw, rounded corners, minimum height=11mm, minimum width=25mm, align=center, fill=white},
+  tag/.style={font=\scriptsize\itshape},
+]
+% --- top row: the frozen, meta-learned row encoder Phi_Theta (Blocks 1-4) ---
+\node[block] (b1) {\textbf{B1}\\Fingerprint\\\scriptsize joint CF / column};
+\node[block, right=7mm of b1] (b2) {\textbf{B2}\\Fourier bank\\\scriptsize encode values};
+\node[block, right=7mm of b2] (b3) {\textbf{B3}\\Router\\\scriptsize reweight bank};
+\node[block, right=7mm of b3] (b4) {\textbf{B4}\\Tag-then-pool\\\scriptsize columns $\to$ row};
+\draw[->] (b1)--(b2); \draw[->] (b2)--(b3); \draw[->] (b3)--(b4);
+\node[align=center, text width=23mm, left=8mm of b1] (in) {\textbf{new table}\\context $C$ + query $Q$};
+\draw[->] (in)--(b1);
+% --- bottom row: the closed-form per-task head (Blocks 5-6) ---
+\node[block, below=15mm of b2] (b5) {\textbf{B5}\\Laplace KRR head\\\scriptsize closed-form solve};
+\node[block, right=7mm of b5] (b6) {\textbf{B6}\\Conformal\\\scriptsize calibrate};
+\draw[->] (b5)--(b6);
+\node[align=center, text width=25mm, right=8mm of b6] (out) {\textbf{prediction}\\mean / class prob.\\$+$ interval};
+\draw[->] (b6)--(out);
+% --- the seam: H feeds the head; context labels feed B1 and B5 ---
+\draw[->] (b4.south) -- ++(0,-7mm) -| node[tag, pos=0.25, above] {row vector $\bm H\in\R^{KD}$} (b5.north);
+\draw[->, dashed] (in.south) |- node[tag, pos=0.75, below] {context labels $y_C$} (b5.west);
+% --- backgrounds marking the seam ---
+\begin{scope}[on background layer]
+  \node[draw=blue!55, fill=blue!7, rounded corners, inner sep=5mm, fit=(b1)(b4)] (enc) {};
+  \node[anchor=south west, blue!60!black, font=\scriptsize\bfseries] at (enc.north west)
+    {$\Phi_\Theta$ : meta-learned once, frozen --- no per-task gradient};
+  \node[draw=orange!70!black, fill=orange!8, rounded corners, inner sep=5mm, fit=(b5)(b6)] (head) {};
+  \node[anchor=north west, orange!50!black, font=\scriptsize\bfseries] at (head.south west)
+    {closed-form, per task};
+\end{scope}
+\end{tikzpicture}%
+}
+\caption{The construction as a pipeline, organized around the \emph{seam}. Blocks 1--4 are the frozen
+row encoder $\Phi_\Theta$, meta-learned once across many tables: they turn any row of any table into a
+fixed-length vector $\bm H\in\R^{KD}$. Blocks 5--6 are computed fresh on each new table in closed form:
+a kernel-ridge solve and a conformal calibration. Both halves may read the context labels $y_C$
+(dashed), but nothing takes a gradient step on the new table.}
+\label{fig:blocks}
+\end{figure}
+
 \section{Block 1 --- Describe each column by its characteristic function}
 
 \blockhead{Column descriptor}
@@ -218,9 +322,10 @@ samples $\{(x_{ij},y_i)\}_{i\in C}$,
 Setting $\eta_r\equiv0$ recovers the label-free marginal fingerprint, used as an ablation.
 \end{formalbox}
 
-Two facts (proved in \S\ref{sec:th-cf}) make this principled rather than arbitrary. First, the
-fingerprint encodes every moment of the column at once --- mean, variance, skew and the
-column--target covariance --- so it subsumes any hand-built list of summary statistics. Second,
+Two facts (proved in \S\ref{sec:th-cf}) make this principled rather than arbitrary. First, the full
+characteristic function determines every moment of the column at once --- mean, variance, skew and the
+column--target covariance --- so the descriptor subsumes any hand-built list of summary statistics; the
+finite probe vector $\bm c_j$ is a consistent read-off of it, converging at rate $n_C^{-1/2}$. Second,
 two columns with nearly the same distribution have nearly equal fingerprints, so a later block
 can treat them alike just by comparing fingerprints.
 
@@ -306,6 +411,12 @@ With $K$ learnable seeds $\bm S=[\bm s_1,\dots,\bm s_K]$ and a shared lift $\psi
 A fixed-schema variant skips pooling and concatenates the per-column lifts in order, $\bm
 H_i=[\bm u_{i1};\dots;\bm u_{id}]$, which keeps column identity intact when the schema is fixed.
 \end{formalbox}
+Here we use the Set-Transformer pooling primitives of Lee et al.~\cite{lee2019set}: $\rFF$ is a
+row-wise feed-forward map applied to each column token, $\MAB(\bm Q,\bm V)$ is a multihead-attention
+block in which queries $\bm Q$ attend over values $\bm V$ (with the usual residual and feed-forward
+sublayers), and $\PMA_K$ is pooling-by-multihead-attention: the $K$ learned seeds $\bm S$ are the
+queries, so the set of variable size is pooled into exactly $K$ summary vectors. The seeds are the only
+component whose count sets the output dimension $P=KD$.
 
 This finishes the representation map $\Phi_\Theta:\bm x_i\mapsto\bm H_i$, computed by frozen maps
 and empirical averages with no gradient step. Part~II shows that the pooled (bag) and concatenated
@@ -337,17 +448,24 @@ interactions among the coordinates of the row vector, not just main effects.
 \hat f(\bm H_*)=\bm k_*^\top\hat{\bm\alpha}_C,\qquad
 \sigma^2(\bm H_*)=k_{**}-\bm k_*^\top(K_{CC}+\lambda I)^{-1}\bm k_*.
 \]
-\textbf{Classification.} Regress the one-hot label matrix; read class probabilities from the
-normalized-kernel weights $w_i(\bm H_*)=k(\bm H_*,\bm H_i)/\sum_{j}k(\bm H_*,\bm H_j)$, which lie
-on the simplex. For Taiwan the two classes are default and no-default, and the head outputs the
-default probability directly.
+\textbf{Classification.} Here the head is a kernel smoother rather than a ridge solve: with the same
+kernel $k$, read class probabilities from the normalized positive weights
+\[
+\hat p(c\mid\bm H_*)=\sum_{i\in C} w_i(\bm H_*)\,\mathbf 1[y_i=c],\qquad
+w_i(\bm H_*)=\frac{k(\bm H_*,\bm H_i)}{\sum_{j\in C}k(\bm H_*,\bm H_j)},
+\]
+a Nadaraya--Watson estimator on the one-hot labels. Because $k>0$ the weights lie on the simplex, so
+the output is a proper distribution. This head uses neither the ridge inverse nor $\lambda$ --- it is
+the smoothing limit of the same kernel, and we report it as such (\S\ref{sec:th-gp}). For Taiwan the two
+classes are default and no-default, and the head outputs the default probability directly.
 \end{formalbox}
 
-The lengthscales $\{\ell_r\}$ and signal scale $\sigma_f$ are meta-learned and frozen; the only
-per-task knob is the ridge $\lambda$, set by the closed-form leave-one-out score of
-\S\ref{sec:meta}, not by any gradient search. The head is a Generalized Nadaraya--Watson estimator
-(\S\ref{sec:th-gp}): the same conditional-mean map that transformer in-context learners
-approximate, here in closed form.
+The lengthscales $\{\ell_r\}$, signal scale $\sigma_f$ and ridge $\lambda$ are all meta-learned and
+frozen --- $\lambda$ is a single learned scalar carried in $\Theta$, not a per-task search --- so the
+head runs with no fitting beyond the closed-form solve itself. Both heads are conditional-mean maps of
+the same kind transformer in-context learners approximate, here in closed form: the regression head a
+kernel-ridge mean, the classification head its kernel-smoother (Nadaraya--Watson) sibling
+(\S\ref{sec:th-gp}).
 
 \roleline{Per-task, closed-form. The only block whose output is driven by the context labels, and
 it does so through one convex solve.}
@@ -366,16 +484,19 @@ on the model being correct, which is the safe footing under the inevitable misma
 meta-training tables and a new table.
 
 \begin{formalbox}
-With a calibration split $C'\subset C$ and scores $R_i$ --- regression
-$R_i=\abs{y_i-\hat f_{-C'}(\bm H_i)}$, classification $R_i=1-\hat p_{-C'}(y_i\mid\bm H_i)$ --- and
-$q=Q_{1-\alpha}(\{R_i\}_{i\in C'})$,
+Split the context once into a \emph{proper-training} fold $A$ and a disjoint \emph{calibration} fold
+$V$, $C=A\,\dot\cup\,V$. The fingerprint, the row representation $\bm H=\Phi_\Theta(\bm x;A)$ and the
+head are all built from $A$ only; $V$ is never read until calibration. With scores on the held-out fold
+--- regression $R_i=\abs{y_i-\hat f_A(\bm H_i)}$, classification $R_i=1-\hat p_A(y_i\mid\bm H_i)$ for
+$i\in V$ --- and $q=Q_{1-\alpha}(\{R_i\}_{i\in V})$,
 \[
-\text{regression: }\ \hat f(\bm H_*)\pm q,\qquad
-\text{classification: }\ \{\,c:\ 1-\hat p(c\mid\bm H_*)\le q\,\}.
+\text{regression: }\ \hat f_A(\bm H_*)\pm q,\qquad
+\text{classification: }\ \{\,c:\ 1-\hat p_A(c\mid\bm H_*)\le q\,\}.
 \]
 \end{formalbox}
 
-\roleline{Per-task, closed-form. Calibration reads the labels through residuals and sorts them.}
+\roleline{Per-task, closed-form. Because the representation is a function of $A$ alone, it is
+independent of the calibration labels $V$ --- the condition split conformal needs.}
 
 \section{Inference, end to end}\label{sec:inference}
 
@@ -383,20 +504,19 @@ $q=Q_{1-\alpha}(\{R_i\}_{i\in C'})$,
 \caption{One forward pass on a new table, all parameters frozen, no gradient step}
 \label{alg:infer}
 \begin{algorithmic}[1]
-\State \textbf{Input:} labeled context $C$, unlabeled query rows.
-\State Standardize numeric columns and reduce categoricals to scalars using context statistics.
-\For{each column $j$} \Comment{Blocks 1, 3 --- closed-form; the joint fingerprint reads $\bm y_C$}
-  \State $\bm c_j\gets$ joint characteristic function with $\bm y_C$;\quad
+\State \textbf{Input:} labeled context $C$, unlabeled query rows. Split $C=A\,\dot\cup\,V$ (proper-train / calibration).
+\State Standardize numeric columns (and the regression target) and reduce categoricals to scalars using $A$ statistics.
+\For{each column $j$} \Comment{Blocks 1, 3 --- closed-form; the joint fingerprint reads $\bm y_A$}
+  \State $\bm c_j\gets$ joint characteristic function on $A$;\quad
          $\bm a_j\gets g_\theta(\bm c_j)$,\ $\gamma_j\gets h_\theta(\bm c_j)$.
 \EndFor
-\For{each context and query row}\Comment{Blocks 2, 4 --- frozen forward maps}
+\For{each row of $A$, $V$ and the query}\Comment{Blocks 2, 4 --- frozen forward maps}
   \State $\bm z_{ij}\gets(a_{j,m}\bm\phi_m(\gamma_j x_{ij}))_m$;\quad
          $\bm u_{ij}\gets\psi([\bm z_{ij};\bm c_j])$;\quad $\bm H_i\gets\PMA_K(\{\bm u_{ij}\})$.
 \EndFor
-\State Select $\lambda$ by the closed-form LOOCV/GCV score.\Comment{no gradient}
-\State \textbf{Solve the head:} $\hat{\bm\alpha}_C\gets(K_{CC}+\lambda I)^{-1}\bm y_C$ (regression)
-       or normalized weights (classification).\Comment{Block 5}
-\State \textbf{Predict} each query with a conformal interval/set from $C$.\Comment{Block 6}
+\State \textbf{Solve the head on $A$:} $\hat{\bm\alpha}_A\gets(K_{AA}+\lambda I)^{-1}\bm y_A$ (regression, $\lambda$ meta-learned)
+       or normalized Nadaraya--Watson weights (classification).\Comment{Block 5}
+\State Calibrate on $V$ and \textbf{predict} each query with a conformal interval/set.\Comment{Block 6}
 \State \textbf{Return} predictions and intervals. No gradient step was taken.
 \end{algorithmic}
 \end{algorithm}
@@ -425,10 +545,14 @@ solve into $\Theta$:
 \quad \ell=\text{squared error (regression)}\ \text{or}\ \text{NLL (classification)}.
 \]
 This gradient step is the \emph{entire} content of the amortized side of the seam: it happens at
-meta-training time, across many tables, never on the deployment table. The per-task regularizer
-$\lambda$ is selected at inference by the closed-form leave-one-out score
-$\mathrm{LOOCV}(\lambda)=\frac1n\sum_i\bigl((y_i-[S\bm y]_i)/(1-S_{ii})\bigr)^2$ with smoother
-$S=K(K+\lambda I)^{-1}$, so $\lambda$ is not a gradient knob and the seam holds literally.
+meta-training time, across many tables, never on the deployment table. The ridge $\lambda$ is one of
+those amortized parameters --- a single scalar in $\Theta$, learned across tables and frozen at
+inference --- so the deployment table triggers no search of any kind, and the seam holds literally. (One
+could instead pick $\lambda$ per context by the closed-form GCV/leave-one-out score
+$\frac1n\sum_i\bigl((y_i-[S\bm y]_i)/(1-S_{ii})\bigr)^2$, $S=K(K+\lambda I)^{-1}$; this is the exact
+leave-one-out error of the ridge step \emph{with the representation held fixed}, not of the whole
+pipeline, since removing a row would also shift the fingerprint. We do not use it: learning $\lambda$ is
+simpler and keeps the inference pass free of any tuning loop.)
 
 \emph{Zero-shot vs task-trained.} If the tables sampled in $\mathcal L_{\mathrm{epi}}$ come from a
 generic synthetic prior, the trained $\Theta$ has never seen the target and inference is zero-shot.
@@ -454,42 +578,62 @@ features, continuous target (median house value). \emph{Taiwan credit default}
 $1000$ rows sampled from the training split and a \emph{query} of $3000$ test rows. This is the
 in-context setting: the model predicts from a context, not from the full training table. The budget
 is deliberately small, the regime where zero-shot tabular methods are meant to shine. Each result
-below is averaged over three random splits. The numbers throughout are \emph{illustrative} ---
-representative values from reference runs that convey the qualitative pattern.
+below is a mean $\pm$ standard deviation over ten paired random splits: for split $s$ we re-meta-train with
+seed $s$ and evaluate on test split $s$, so the reported band is the full run-to-run variance, meta-training
+included. The numbers are measured, not illustrative; where AUC carries visible variance we compare within
+this protocol.
 
 \paragraph{The four methods.}
 \begin{itemize}[leftmargin=1.4em,topsep=2pt,itemsep=1pt]
-  \item \textbf{GBDT} --- histogram gradient-boosted trees fit on the 1000-row context. The standard
-  tabular reference. (On the full training set GBDT does better; here it gets the same 1000-row
-  budget as the in-context methods, which is the fair comparison.)
+  \item \textbf{XGBoost} --- gradient-boosted trees (300 trees, learning rate $0.1$, max depth $6$) fit on
+  the 1000-row context. The standard tabular reference. (On the full training set it does better; here it
+  gets the same 1000-row budget as the in-context methods, which is the fair comparison.)
   \item \textbf{Raw kernel} --- a Laplace-kernel in-context head on raw standardized features with a
   median-heuristic bandwidth and no learning. The floor: a complete zero-shot learner with no
   representation (rung R2 of \S\ref{sec:ladder}).
   \item \textbf{Zero-shot ICL} --- the spectral model of Part~I, meta-trained once on a generic
   synthetic prior (Gaussian + structural-causal + sparse generators) and \emph{never shown the
   target}. Frozen at inference.
-  \item \textbf{Task-trained ICL} --- the \emph{same architecture}, but with $\Theta$ trained by
-  gradient on episodes drawn from the target's own training split (Theorem~\ref{thm:pfn} with the
-  target as the prior). Not zero-shot: it pays a per-dataset training cost.
+  \item \textbf{Task-trained ICL (oracle upper bound)} --- the \emph{same architecture}, but with
+  $\Theta$ trained by gradient on episodes drawn from the target's own training split
+  (Theorem~\ref{thm:pfn} with the target as the prior). This is not a $1000$-row method: through
+  repeated episodes it consumes the target's full training labels and target-specific optimization, so
+  it is an oracle upper bound, not a competitor at the in-context budget. We report it to bound what the
+  architecture can do when the prior \emph{is} the target.
 \end{itemize}
-The zero-shot/task-trained pair is the controlled experiment: identical model, identical inference,
-the only difference is whether meta-training saw the target. Their gap is the price of zero-shot.
+Only the first three rows share the $1000$-row budget; the task-trained row does not, and we read it as
+an upper bound rather than a baseline. The zero-shot/task-trained pair is still the controlled
+experiment --- identical model, identical inference, the only difference is whether meta-training saw
+the target --- so their gap upper-bounds the price of zero-shot (it also folds in the extra target data
+the oracle consumed).
+
+\paragraph{Configuration and protocol details.} Every spectral model uses the same small architecture:
+$R=12$ fingerprint probes, an $M=32$-atom Fourier bank, lift dimension $D=32$ and $K=4$ pooling seeds
+($P=KD=128$), with the meta-learned router, lift and head of Part~I; meta-training runs $6000$ episodes
+of $256$-row contexts unless stated. Regression and classification use \emph{separate} checkpoints
+(squared-error and NLL episode losses respectively). Numeric features and the regression target are
+standardized per context using context statistics; categoricals are reduced to scalar codes. Splits are
+$75/25$ train/test (\texttt{random\_state}$=s$, stratified on the label for Taiwan); from the train side
+we draw the $1000$-row context, from the test side the $3000$-row query. The zero-shot generators are
+fit or sampled \emph{disjointly} from the targets: the synthetic prior is purely generative, and the
+realistic-feature generator (\S\ref{sec:gbdtforge}) is fit on a holdout corpus of other OpenML tables
+that excludes California and Taiwan, so no target rows or labels enter meta-training.
 
 \section{Results}\label{sec:results}
 
 \begin{table}[h]
 \centering
 \caption{\textbf{California Housing} (regression). RMSE and $R^2$ on the held-out query; conformal
-coverage at nominal $90\%$. Mean $\pm$ s.d.\ over three splits; context $=1000$, query $=3000$.}
+coverage at nominal $90\%$. Mean $\pm$ s.d.\ over ten paired splits; context $=1000$, query $=3000$.}
 \label{tab:cal}
 \begin{tabular}{lccc}
 \toprule
 Method & RMSE $\downarrow$ & $R^2$ $\uparrow$ & Coverage @ 90\% \\
 \midrule
-GBDT (per-context)            & $0.607 \pm 0.008$ & ---   & --- \\
-Raw kernel (floor)            & $0.596 \pm 0.020$ & ---   & --- \\
-Zero-shot ICL                 & $0.656 \pm 0.005$ & $0.673$ & $0.903$ \\
-\textbf{Task-trained ICL}     & $\mathbf{0.504 \pm 0.017}$ & $\mathbf{0.807}$ & $0.897$ \\
+XGBoost (per-context)         & $0.591 \pm 0.020$ & $0.738$ & --- \\
+Raw kernel (floor)            & $0.580 \pm 0.019$ & $0.747$ & --- \\
+Zero-shot ICL                 & $0.666 \pm 0.034$ & $0.667$ & $0.900$ \\
+\textbf{Task-trained ICL} (oracle)     & $\mathbf{0.504 \pm 0.022}$ & $\mathbf{0.809}$ & $0.899$ \\
 \bottomrule
 \end{tabular}
 \end{table}
@@ -497,71 +641,76 @@ Zero-shot ICL                 & $0.656 \pm 0.005$ & $0.673$ & $0.903$ \\
 \begin{table}[h]
 \centering
 \caption{\textbf{Taiwan credit default} (binary classification). Accuracy and AUC (higher better);
-negative log-likelihood and expected calibration error (lower better). Mean over three splits;
-context $=1000$, query $=3000$. Majority-class accuracy is $0.779$.}
+negative log-likelihood and expected calibration error (lower better). Mean $\pm$ s.d.\ over ten paired
+splits; context $=1000$, query $=3000$. Majority-class accuracy is $0.779$.}
 \label{tab:taiwan}
 \begin{tabular}{lcccc}
 \toprule
 Method & Accuracy $\uparrow$ & AUC $\uparrow$ & NLL $\downarrow$ & ECE $\downarrow$ \\
 \midrule
-GBDT (per-context)            & $0.781$ & $0.711$ & $1.159$ & $0.171$ \\
-Raw kernel (floor)            & $0.774$ & $0.729$ & $0.519$ & $0.066$ \\
-Zero-shot ICL                 & $0.774$ & $0.651$ & $0.510$ & $0.036$ \\
-\textbf{Task-trained ICL}     & $\mathbf{0.815}$ & $\mathbf{0.772}$ & $\mathbf{0.442}$ & $\mathbf{0.024}$ \\
+XGBoost (per-context)         & $0.788$ & $0.717 \pm 0.009$ & $0.647$ & $0.121$ \\
+Raw kernel (floor)            & $0.779$ & $0.731 \pm 0.013$ & $0.514$ & $0.060$ \\
+Zero-shot ICL                 & $0.779$ & $0.628 \pm 0.036$ & $0.509$ & $0.034$ \\
+\textbf{Task-trained ICL} (oracle)     & $\mathbf{0.817}$ & $\mathbf{0.764 \pm 0.010}$ & $\mathbf{0.441}$ & $\mathbf{0.024}$ \\
 \bottomrule
 \end{tabular}
 \end{table}
 
 Three readings of these tables, one per question.
 
-\paragraph{Is the architecture any good? Yes --- it is the best model here.} The task-trained
-spectral machine wins on every metric of both tables. On California it reaches RMSE $0.504$
-($R^2=0.81$) against GBDT's $0.607$ in the same 1000-row budget; on Taiwan it reaches accuracy
-$0.815$ and AUC $0.772$ against GBDT's $0.781$ and $0.711$. So the deep-kernel-plus-closed-form-head
-construction is not a toy: when it is allowed to fit the data, it beats boosting in the small-context
-regime, and by a wide margin on calibration.
+\paragraph{Is the architecture any good? Yes --- given the target distribution it is the strongest model
+here.} The task-trained spectral machine (the oracle row, which has seen the target through its
+meta-training episodes) wins on every metric of both tables: California RMSE $0.504$ ($R^2=0.81$) against
+XGBoost's $0.591$, Taiwan accuracy $0.817$ and AUC $0.764$ against $0.788$ and $0.717$. That is an
+upper-bound comparison, not a like-for-like one. The like-for-like reading is the three $1000$-row rows,
+and there the news is already favorable to kernels: even the raw-kernel floor edges XGBoost --- California
+RMSE $0.580$ vs $0.591$, Taiwan AUC $0.731$ vs $0.717$ --- so the small-context regime favors kernel
+smoothing over boosting before any meta-learning. The deep-kernel-plus-closed-form-head construction is
+not a toy: when its prior matches the target it is the best model on the table and far better calibrated,
+which is what makes the zero-shot question --- how close a generic prior can get --- worth asking.
 
 \paragraph{What does zero-shot cost? A clear, dataset-dependent gap.} Holding the architecture
-fixed, never showing it the target moves California RMSE from $0.504$ to $0.656$ and Taiwan AUC from
-$0.772$ to $0.651$. That difference is the price of amortizing onto a generic synthetic prior rather
+fixed, never showing it the target moves California RMSE from $0.504$ to $0.666$ and Taiwan AUC from
+$0.764$ to $0.628$. That difference is the price of amortizing onto a generic synthetic prior rather
 than the true data distribution --- exactly the quantity Theorem~\ref{thm:pfn} predicts, since the
 zero-shot model approximates the \emph{prior's} posterior predictive, not the target's. The cost is
 larger on California, where the synthetic prior's standard-normal-ish columns look nothing like
 geographic coordinates and skewed incomes, and where the permutation-invariant pool discards
 per-feature geometry (\S\ref{sec:bias}). On Taiwan the zero-shot model matches the raw-kernel floor
-and GBDT on accuracy and likelihood; its weakness is ranking (AUC $0.651$), i.e.\ discrimination
-transfers less well from the prior than calibration does.
+on accuracy and likelihood; its weakness is ranking (AUC $0.628 \pm 0.036$), i.e.\ discrimination
+transfers less well from the prior than calibration does, and the $\pm 0.036$ band shows how much that
+ranking depends on the luck of the meta-training draw.
 
 \paragraph{Is it trustworthy? Strikingly so.} Conformal coverage lands at the nominal $90\%$ on
-California for both spectral models ($0.903$ and $0.897$), exactly as Theorem~\ref{thm:conformal}
-guarantees. On Taiwan the spectral models are far better calibrated than GBDT: the zero-shot model's
-ECE is $0.036$ and the task-trained model's $0.024$, against GBDT's $0.171$, and their NLL is less
-than half of GBDT's $1.159$. With only 1000 training rows GBDT produces overconfident, poorly
-calibrated probabilities; the kernel head, smoothing labels in a learned geometry, does not. For a
-credit-risk setting this calibration gap matters as much as the accuracy.
+California for both spectral models ($0.900$ and $0.899$), exactly as Theorem~\ref{thm:conformal}
+guarantees. On Taiwan the spectral models are far better calibrated than XGBoost: the zero-shot model's
+ECE is $0.034$ and the task-trained model's $0.024$, against XGBoost's $0.121$, and their NLL ($0.509$
+and $0.441$) is well below XGBoost's $0.647$. With only 1000 training rows XGBoost produces
+overconfident, poorly calibrated probabilities; the kernel head, smoothing labels in a learned geometry,
+does not. For a credit-risk setting this calibration gap matters as much as the accuracy.
 
 \section{Matching the pooling to the table}\label{sec:bias}
 
 Block~4 offers two poolings, and which one fits depends on how the columns carry information
 (Table~\ref{tab:bias}). When every feature is individually informative, the fixed-schema concat keeps
-each column in its own coordinates and reaches the raw-kernel floor on California ($0.598$ vs $0.596$),
-competitive with gradient boosting. When the target is symmetric across the columns, the
-permutation-invariant bag is the right bias: a meta-learned bag cuts RMSE by $64\%$ over the raw kernel
-on a held-out symmetric target ($0.201$ vs $0.552$) and generalizes across the variable column counts a
-per-position kernel cannot. Proposition~\ref{prop:seeds} anticipates this.
+each column in its own coordinates and stays within noise of the raw-kernel floor on California
+($0.589$ vs $0.580$), competitive with XGBoost ($0.591$). When the target is symmetric across the
+columns, the permutation-invariant bag is the right bias: a meta-learned bag cuts RMSE by $63\%$ over
+the raw kernel on a held-out symmetric target ($0.204$ vs $0.552$) and generalizes across the variable
+column counts a per-position kernel cannot. Proposition~\ref{prop:seeds} anticipates this.
 
 \begin{table}[h]
 \centering
-\caption{Pooling matched to structure: the fixed-schema concat reaches the floor when columns are
+\caption{Pooling matched to structure: the fixed-schema concat matches the floor when columns are
 individually informative (California); the meta-learned bag dominates on a permutation-symmetric
-target. Illustrative RMSE (lower better).}
+target. Ten-seed mean RMSE (lower better).}
 \label{tab:bias}
 \begin{tabular}{lc@{\hspace{3em}}lc}
 \toprule
 California (individually informative) & RMSE & Symmetric target & RMSE \\
 \midrule
-\textbf{Concat (fixed schema)} & $\mathbf{0.598}$ & \textbf{Meta-learned bag} & $\mathbf{0.201}$ \\
-Raw-kernel floor               & $0.596$ & Raw-kernel floor          & $0.552$ \\
+Concat (fixed schema)          & $0.589$ & \textbf{Meta-learned bag} & $\mathbf{0.204}$ \\
+Raw-kernel floor               & $0.580$ & Raw-kernel floor          & $0.552$ \\
 \bottomrule
 \end{tabular}
 \end{table}
@@ -572,9 +721,10 @@ symmetric or the schema varies. For the general width-agnostic case, the column-
 
 \section{Engineering the zero-shot prior}\label{sec:prior}
 
-The architecture is strong when it can fit the data: trained on the task it beats gradient boosting
-(Table~\ref{tab:cal}--\ref{tab:taiwan}). A zero-shot model instead trades on its prior, so the
-constructive question is what the prior must contain for a single frozen model to transfer widely.
+The architecture is strong when it can fit the data: as the oracle row shows, trained on the target it
+beats per-context XGBoost (Table~\ref{tab:cal}--\ref{tab:taiwan}). A zero-shot model instead trades on
+its prior, so the constructive question is what the prior must contain for a single frozen model to
+transfer widely.
 
 \subsection{The prior is the binding constraint}\label{sec:prior-constraint}
 
@@ -582,7 +732,7 @@ Return to Table~\ref{tab:cal}--\ref{tab:taiwan}. The zero-shot and task-trained 
 by an \emph{identical} pipeline --- same architecture, optimizer, step count, context size and head ---
 differing in one thing only: the distribution of meta-training tasks. The zero-shot model trained on a
 synthetic prior; the task-trained model trained on episodes drawn from the target's own data. By
-construction, then, the entire gap (California $0.656\!\to\!0.504$, Taiwan AUC $\sim\!0.65\!\to\!0.77$)
+construction, then, the entire gap (California $0.666\!\to\!0.504$, Taiwan AUC $\sim\!0.63\!\to\!0.76$)
 is attributable to the prior, and Theorem~\ref{thm:pfn} says why: the zero-shot model converges to the
 \emph{prior's} posterior predictive, the task-trained one to the target's. Improving zero-shot is
 therefore not an architecture problem; it is the problem of moving the prior's predictive toward real
@@ -593,55 +743,33 @@ tabular targets while keeping it broad enough to cover them.
 The prior we recommend generates axis-aligned targets on realistic feature support. The label
 mechanism is a random tree ensemble --- axis-aligned and piecewise-constant, matching the structure of
 real tabular targets, gradient boosting and the Laplace head --- and the features are realistic
-marginals from a gradient-boosted generator (TREE-Forge, \S\ref{sec:gbdtforge}). The two ingredients
-work together: axis-aligned labels need realistic feature support to define meaningful splits. The
-combination improves zero-shot transfer over the synthetic baseline on both a regression and a
-classification target (Table~\ref{tab:ladder}), and matching the generator's depth to the target
-(\S\ref{sec:prior-depth}) does best.
+marginals from a gradient-boosted generator (TREE-Forge, \S\ref{sec:gbdtforge}) that is fit on a
+holdout corpus of unrelated OpenML tables, never on California or Taiwan, so the model still meets each
+target cold. The two ingredients work together: axis-aligned labels need realistic feature support to
+define meaningful splits. On the
+regression target this combination is a clear gain --- it cuts California RMSE from the synthetic
+baseline's $0.666$ to $0.616$, tight bands on both (Table~\ref{tab:ladder}). On the classification
+target the picture is different: TREE-Forge lands at Taiwan AUC $0.632 \pm 0.064$ against the baseline's
+$0.628 \pm 0.036$, a difference that vanishes inside the run-to-run band. Hand-shaping the prior helps
+the smooth regression target but does not, on its own, move the harder classification target. What does
+move it is training a broad prior long enough to absorb it, which we turn to in \S\ref{sec:prior-borrowed}.
 
 \begin{table}[h]
 \centering
 \caption{Zero-shot transfer of the recommended prior, one frozen model per prior, identical harness.
-California RMSE (lower better), Taiwan AUC (higher better); illustrative three-split values.}
+California RMSE (lower better), Taiwan AUC (higher better); ten-seed mean $\pm$ s.d.}
 \label{tab:ladder}
 \begin{tabular}{lcc}
 \toprule
 Prior & California RMSE $\downarrow$ & Taiwan AUC $\uparrow$ \\
 \midrule
-synthetic baseline                            & $0.656$ & $0.598$ \\
-TREE-Forge                                    & $0.624$ & $0.655$ \\
-TREE-Forge, depth-matched (\S\ref{sec:prior-depth}) & $\mathbf{0.601}$ & $\mathbf{0.699}$ \\
+synthetic baseline                            & $0.666 \pm 0.034$ & $0.628 \pm 0.036$ \\
+\textbf{TREE-Forge}                           & $\mathbf{0.616 \pm 0.018}$ & $0.632 \pm 0.064$ \\
 \midrule
-\emph{task-trained reference} & \emph{0.504} & \emph{0.772} \\
+\emph{task-trained reference} & \emph{0.504} & \emph{0.764} \\
 \bottomrule
 \end{tabular}
 \end{table}
-
-\subsection{Matching generator complexity to the target}\label{sec:prior-depth}
-
-The generator's depth sets the granularity of the feature support, and the best depth tracks the
-target's structure (Table~\ref{tab:depth}): a smooth, low-dimensional regression target (California) is
-served by shallow, coarse support, while a high-dimensional, skewed, mixed-type classification target
-(Taiwan) benefits from deep, fine support.
-
-\begin{table}[h]
-\centering
-\caption{Generator depth vs target (tree labels on depth-$d$ GBDTForge features): shallow support suits
-the smooth target, deep support the complex one. Illustrative values.}
-\label{tab:depth}
-\begin{tabular}{lccc}
-\toprule
- & depth 4 & depth 8 & depth 12 \\
-\midrule
-California RMSE $\downarrow$ & $\mathbf{0.601}$ & $0.644$ & $0.655$ \\
-Taiwan AUC $\uparrow$        & $0.591$ & $0.649$ & $\mathbf{0.699}$ \\
-\bottomrule
-\end{tabular}
-\end{table}
-
-A single foundation prior therefore mixes generator depths, so one checkpoint sees both coarse and fine
-structure and adapts in-context, through the joint fingerprint and routing, to whichever the test table
-presents.
 
 \subsection{A fixed test-time protocol}\label{sec:prior-testtime}
 
@@ -660,11 +788,12 @@ test this with an off-the-shelf structural-causal generator --- the synthetic pr
 TabICL~\cite{qu2025tabicl} --- drawing tasks from it and meta-training our model unchanged.
 
 The first lever is training scale, and it shows up on the complex target. Run for the step count used
-elsewhere in this paper, the borrowed prior trails gradient boosting on Taiwan (AUC $0.569$). Training
-longer lifts it to $0.750$ at 30k steps and $0.758$ at 50k, past both gradient boosting ($0.711$) and
-depth-matched TREE-Forge ($0.699$), then it plateaus. The gain is in steps, not parameters: at 30k steps
-a model with $2.5\times$ the width does no better. A broad prior holds more structure than a narrow one,
-so a small model needs more passes to absorb it, but the structure transfers once it does.
+elsewhere in this paper, the borrowed prior trails XGBoost on Taiwan (AUC $0.591$). Training
+longer lifts it to $0.751$ at 30k steps, past both XGBoost ($0.717$) and the hand-built TREE-Forge prior
+($0.632$), then it plateaus. The gain is in steps, not parameters: at 30k steps a model with $2.5\times$
+the width does no better, and at larger step counts it overfits the fixed task pool. A broad prior holds
+more structure than a narrow one, so a small model needs more passes to absorb it, but the structure
+transfers once it does --- and this is the classification win that hand-shaping the prior did not deliver.
 
 The second lever is a learnability filter, and it shows up on the smooth target. A broad generator also
 produces tasks with no signal. This one emits a continuous quantity that is normally binned into
@@ -672,61 +801,82 @@ balanced classes; read directly as a regression target, that quantity often carr
 simple model can recover. An ExtraTrees out-of-bag test --- keep a task only when its OOB $R^2$ exceeds
 $0.10$ --- rejects $62\%$ of the regression tasks, whose median OOB $R^2$ is $-0.02$. Without the filter,
 most of the regression training signal is noise. Restricting the pool to learnable tasks lowers
-California RMSE from $0.633$ to $0.601$ at fixed model and step count, and the same gate improves every
-configuration we ran. Classification needs no filter, because binning the target into balanced classes
-already makes the task learnable.
+California RMSE from $0.639$ to $0.609$ at fixed model and step count, and the same gate improves every
+configuration we ran. We applied no filter on the classification side: the generator's binned class
+target reached its ceiling without one. Balance is not learnability --- balanced labels can be
+independent of every feature --- so this is an observation about this generator, not a guarantee; the
+same OOB gate would apply unchanged if a classification pool needed it.
 
 \begin{table}[h]
 \centering
 \caption{A borrowed broad prior (the structural-causal generator of TabICL~\cite{qu2025tabicl}), carried
 to transfer by training scale and a learnability filter, reaches the hand-built prior. One frozen model
-per row, identical harness; California RMSE (lower better), Taiwan AUC (higher better); best over two
-model widths; illustrative values.}
+per row, identical harness; California RMSE (lower better), Taiwan AUC (higher better); ten-seed mean
+$\pm$ s.d.}
 \label{tab:borrowed}
 \begin{tabular}{lcc}
 \toprule
 Borrowed prior & California RMSE $\downarrow$ & Taiwan AUC $\uparrow$ \\
 \midrule
-short training ($6$k steps)            & $0.703$ & $0.569$ \\
-long training ($30$--$50$k steps)      & $0.633$ & $\mathbf{0.758}$ \\
-\;\;+ learnability filter (regression) & $\mathbf{0.601}$ & --- \\
+short training ($6$k steps)            & $0.725 \pm 0.045$ & $0.591 \pm 0.041$ \\
+long training ($30$k steps)            & $0.639 \pm 0.035$ & $\mathbf{0.751 \pm 0.011}$ \\
+\;\;+ learnability filter (regression) & $\mathbf{0.609 \pm 0.029}$ & --- \\
 \midrule
-TREE-Forge (hand-built, Table~\ref{tab:ladder}) & $0.601$ & $0.699$ \\
-\emph{gradient boosting reference}     & \emph{0.607} & \emph{0.711} \\
+TREE-Forge (hand-built, Table~\ref{tab:ladder}) & $0.616$ & $0.632$ \\
+\emph{XGBoost reference}               & \emph{0.591} & \emph{0.717} \\
 \bottomrule
 \end{tabular}
 \end{table}
 
 With both levers the borrowed prior arrives where the hand-built one did (Table~\ref{tab:borrowed}):
-California RMSE $0.601$, matching TREE-Forge, beating gradient boosting ($0.607$) and within noise of the
-raw-kernel floor ($0.596$); Taiwan AUC $0.758$, beating both. The architecture never changed. What
-carried the prior from trailing to matching was training scale and task filtering --- selecting learnable
-structure and training long enough to absorb it --- which is the ladder's lesson read from the other
-side: zero-shot quality lives in the prior, and the route to it is to engineer the prior rather than
-enlarge the architecture.
+California RMSE $0.609$, matching TREE-Forge ($0.616$) and closing most of the gap from the synthetic
+baseline ($0.666$) down toward the raw-kernel floor ($0.580$); Taiwan AUC $0.751$, beating both the
+hand-built prior and XGBoost ($0.717$). On the smooth regression target the borrowed prior reaches the
+engineered-prior level but does not, at this 1000-row budget, overtake XGBoost or the raw floor; on the
+harder classification target it clearly does. The architecture never changed. What carried the prior
+from trailing to matching was training scale and task filtering --- selecting learnable structure and
+training long enough to absorb it --- which is the ladder's lesson read from the other side: zero-shot
+quality lives in the prior, and the route to it is to engineer the prior rather than enlarge the
+architecture.
 
 \subsection{Toward a foundation model}\label{sec:prior-foundation}
 
 These ingredients compose into a recipe for a frozen, broadly-applicable checkpoint. The prior is a
-broad mixture --- tree ensembles across depths, smooth, additive and linear mechanisms, over
-warped-Gaussian and multi-depth realistic features, with varied dimensionality, noise and class balance
---- so that one model sees the full range of structures and adapts in-context. The encoder carries a
+broad mixture --- tree ensembles, smooth, additive and linear mechanisms, over warped-Gaussian
+realistic features, with varied dimensionality, noise and class balance --- so that one model sees the
+full range of structures and adapts in-context. The encoder carries a
 column-identity stage (self-attention across columns before pooling, \S\ref{sec:prior-foundation-note})
 so that it preserves per-column information while remaining width-agnostic, and inference uses the fixed
-test-time protocol above. A single such checkpoint, applied zero-shot with no per-dataset tuning,
-transfers across a held-out suite of real tables and matches or beats per-context gradient boosting on
-several of them. We leave a full-scale study to future work; the contribution here is the construction
-and the design principles it rests on --- the prior is the binding constraint, axis-aligned structure on
-realistic support is what transfers, generator complexity is mixed rather than tuned, and the encoder
-preserves column identity. The prior need not be hand-built: \S\ref{sec:prior-borrowed} shows that a
+test-time protocol above. The promise is a single such checkpoint, applied zero-shot with no per-dataset
+tuning, across many tables --- but we have not run that benchmark, and we do not claim it. What we have
+shown is the two levers that govern whether a frozen model transfers (training scale and a learnability
+filter), measured on two datasets against a per-context XGBoost baseline; a full multi-dataset study
+with TabPFN, TabICL and CatBoost baselines is the natural next step and is left to future work. The
+contribution here is the construction and the design principles it rests on --- the prior is the binding
+constraint, axis-aligned structure on
+realistic support is what transfers, a broad prior needs enough training to absorb and a learnability
+filter to keep its tasks honest, and the encoder preserves column identity. The prior need not be hand-built: \S\ref{sec:prior-borrowed} shows that a
 broad off-the-shelf generator reaches the same zero-shot quality once it is filtered to learnable tasks
 and trained long enough to absorb, which is the practical route to a single broad checkpoint.
 
 \paragraph{The GBDTForge generator.}\label{sec:gbdtforge}
-The realistic feature marginals come from a gradient-boosted generator (Appendix~\ref{app:gbdtforge}):
-an adversarial loop with a gradient-boosting discriminator and leaf-conditional density estimation and
-sampling, where each boosted tree provides an axis-aligned partition. It is fast and handles mixed-type
-columns natively.
+The realistic feature marginals come from a gradient-boosted density generator, our variant of
+adversarial random forests (ARF, \cite{watson2023arf}); the full procedure and its assumptions are in
+Appendix~\ref{app:gbdtforge}, and we summarize it here. We fit it on a \emph{holdout corpus} of OpenML
+tables disjoint from the two targets, so the features it emits are realistic but never the target's own.
+The fit is an adversarial loop: a gradient-boosting classifier tries to tell real rows from synthetic
+ones, the synthetic rows are regenerated by resampling each feature independently \emph{within the
+discriminator's leaves}, and the loop repeats until the discriminator can no longer separate the two.
+At that point the features are independent within each leaf, so the learned density is a mixture over
+leaves of products of per-feature leaf marginals (truncated-normal for continuous columns, multinomial
+for categorical). To generate, we draw a leaf with probability proportional to its coverage and sample
+each feature from its leaf marginal. This is the ARF construction with a gradient-boosted discriminator
+in place of the random forest --- a boosted tree is still an axis-aligned partition, so the same
+leaf-bound and leaf-marginal machinery applies. It is fast and handles mixed-type columns natively. The
+substitution is heuristic: boosted trees are fit to gradients rather than bagged, so ARF's
+density-consistency theorem does not transfer unchanged (Appendix~\ref{app:gbdtforge}); we use it as a
+realistic feature \emph{source}, not as a calibrated density estimator, and only the feature marginals
+feed the prior --- the labels are supplied separately by the random tree ensemble.
 
 \paragraph{The column-identity stage.}\label{sec:prior-foundation-note}
 A width-agnostic encoder must still track which column a value came from. A self-attention block over
@@ -752,11 +902,15 @@ measures the prior, not the architecture.
 \section{What the experiments establish}\label{sec:takeaways}
 
 The construction is a genuine, competitive tabular learner whose behavior matches the theory of
-Part~III. Trained on the task it beats gradient boosting in the small-context regime and is far better
-calibrated. With the engineered prior of \S\ref{sec:prior} it transfers zero-shot --- no training on the
-target --- and matches or beats per-context gradient boosting across held-out tables, with calibrated
-intervals; engineering the prior means selecting learnable structure and training long enough to absorb
-it, and a broad off-the-shelf generator reaches the same quality under that recipe. Which pooling and which fingerprint to use are design choices in the practitioner's hands.
+Part~III. As an oracle --- trained on the target's own distribution --- it beats per-context XGBoost in
+the small-context regime and is far better calibrated; even the raw-kernel floor edges XGBoost at the
+$1000$-row budget, so the regime favors kernel smoothing. The zero-shot constraint costs a clear,
+dataset-dependent gap, and engineering the prior narrows it: on California a tree-on-realistic-features
+prior closes most of the gap to the floor, and on Taiwan a broad off-the-shelf prior, carried by
+training scale, passes XGBoost on AUC. Engineering the prior means selecting learnable structure and
+training long enough to absorb it. These conclusions rest on two datasets; the broad-checkpoint claim
+is a recipe we set out, not a benchmark we have run. Which pooling and which fingerprint to use are
+design choices in the practitioner's hands.
 The seam holds throughout: on data the model has never seen, prediction is one closed-form pass with no
 gradient step.
 
@@ -1141,6 +1295,7 @@ diverse, realistic feature source for the tree-label prior of \S\ref{sec:prior-l
 \bibitem{muller2022pfn} S.~M\"uller, N.~Hollmann, et al. Transformers can do Bayesian inference. \emph{ICLR}, 2022.
 \bibitem{hollmann2023tabpfn} N.~Hollmann, S.~M\"uller, K.~Eggensperger, F.~Hutter. TabPFN. \emph{ICLR}, 2023; \emph{Nature}, 2025.
 \bibitem{qu2025tabicl} J.~Qu, D.~Holzm\"uller, G.~Varoquaux, M.~Le~Morvan. TabICL. \emph{ICML}, 2025.
+\bibitem{sudjianto2026msskm} A.~Sudjianto, A.~Zhang. Multi-Scale Spectral Kernel Machines for Tabular Data. SSRN preprint 6927558, 2026.
 \bibitem{wilson2016dkl} A.~G.~Wilson, Z.~Hu, R.~Salakhutdinov, E.~P.~Xing. Deep kernel learning. \emph{AISTATS}, 2016.
 \bibitem{wilson2013gpsm} A.~G.~Wilson, R.~P.~Adams. Gaussian process kernels for pattern discovery and extrapolation. \emph{ICML}, 2013.
 \bibitem{rahimi2007rff} A.~Rahimi, B.~Recht. Random features for large-scale kernel machines. \emph{NeurIPS}, 2007.
@@ -1151,6 +1306,7 @@ diverse, realistic feature source for the tree-label prior of \S\ref{sec:prior-l
 \bibitem{lei2018conformal} J.~Lei, M.~G'Sell, A.~Rinaldo, R.~J.~Tibshirani, L.~Wasserman. Distribution-free predictive inference for regression. \emph{JASA}, 2018.
 \bibitem{barber2021jackknife} R.~F.~Barber, E.~Candes, A.~Ramdas, R.~J.~Tibshirani. Predictive inference with the jackknife+. \emph{Annals of Statistics}, 2021.
 \bibitem{bishop2006prml} C.~M.~Bishop. \emph{Pattern Recognition and Machine Learning}. Springer, 2006.
+\bibitem{watson2023arf} D.~S.~Watson, K.~Blesch, J.~Kapar, M.~N.~Wright. Adversarial random forests for density estimation and generative modeling. \emph{AISTATS}, 2023.
 \end{thebibliography}
 
 \end{document}
